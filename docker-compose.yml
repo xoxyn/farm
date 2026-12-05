@@ -15,5 +15,17 @@ services:
     volumes:
       - rustfs-data:/data
 
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: render
+      POSTGRES_PASSWORD: render
+      POSTGRES_DB: render
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+
 volumes:
   rustfs-data:
+  pg-data:
