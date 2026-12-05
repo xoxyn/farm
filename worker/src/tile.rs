@@ -9,22 +9,29 @@ pub struct Tile {
     pub h: u32,  // height in pixels (smaller on the bottom edge)
 }
 
+impl Tile {
+    /// Build the tile at column `tx`, row `ty` for an image of the given size.
+    pub fn at(tx: u32, ty: u32, width: u32, height: u32, size: u32) -> Tile {
+        let x = tx * size;
+        let y = ty * size;
+        Tile {
+            tx,
+            ty,
+            x,
+            y,
+            w: size.min(width - x),
+            h: size.min(height - y),
+        }
+    }
+}
+
 pub fn tiles(width: u32, height: u32, size: u32) -> Vec<Tile> {
     let cols = width.div_ceil(size);
     let rows = height.div_ceil(size);
     let mut out = Vec::new();
     for ty in 0..rows {
         for tx in 0..cols {
-            let x = tx * size;
-            let y = ty * size;
-            out.push(Tile {
-                tx,
-                ty,
-                x,
-                y,
-                w: size.min(width - x),
-                h: size.min(height - y),
-            });
+            out.push(Tile::at(tx, ty, width, height, size));
         }
     }
     out

@@ -1,0 +1,1 @@
+Generate type before running

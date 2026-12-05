@@ -1,5 +1,4 @@
-mod mandelbrot;
-mod tile;
+use worker::{mandelbrot, tile};
 
 use image::{RgbaImage, imageops};
 use rayon::prelude::*;
