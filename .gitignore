@@ -1,0 +1,20 @@
+# Rust
+target/
+
+# Node
+node_modules/
+dist/
+
+# Env and secrets
+.env
+
+# Local data
+data/
+*.png
+!web/public/*.png
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+plan.md

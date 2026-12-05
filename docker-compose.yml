@@ -1,0 +1,19 @@
+services:
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+
+  rustfs:
+    image: rustfs/rustfs:latest
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
+    environment:
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+    volumes:
+      - rustfs-data:/data
+
+volumes:
+  rustfs-data:
