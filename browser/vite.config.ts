@@ -5,6 +5,9 @@ import { defineConfig } from 'vite'
 export default defineConfig({
     plugins: [svelte()],
     server: {
-        proxy: { "/tiles": "http://localhost:3000" },
+        proxy: {
+            "/tiles": "http://localhost:3000",
+            "/ws": { target: "ws://localhost:3000", ws: true },
+        },
     },
 })

@@ -3,15 +3,19 @@
 
   const TILE = 256;
   const MAX_Z = 40;
+  const ANCESTOR_LEVELS = 3; // must match the gateway
   // MUST match worker/src/mandelbrot.rs
   const WORLD_RE_MIN = -2.5;
   const WORLD_IM_MIN = -1.75;
   const WORLD_SPAN = 3.5;
 
-  type Entry = { state: "loading" | "pending" | "ready"; bitmap?: ImageBitmap };
+  type Entry = { state: "fetching" | "ready"; bitmap?: ImageBitmap };
+  type View = { z: number; x0: number; x1: number; y0: number; y1: number };
 
   let canvas: HTMLCanvasElement;
   let showGrid = $state(false);
+  let live = $state(false);
+  let fillMs = $state<number | null>(null);
   let hud = $state({ zoom: 2, re: -0.75, im: 0, ready: 0, total: 0 });
 
   // The view: center in normalized world coordinates (0..1) plus a fractional zoom level.
@@ -25,7 +29,7 @@
   let hashTimer: ReturnType<typeof setTimeout> | undefined;
 
   const cache = new Map<string, Entry>();
-  let wanted = new Set<string>(); // tiles currently on screen
+  let keep = new Set<string>(); // visible tiles and their ancestors: never evict these
 
   const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
@@ -33,12 +37,67 @@
     if (!raf) raf = requestAnimationFrame(draw);
   }
 
-  // ---- tile loading -------------------------------------------------------
+  // ---- WebSocket: tell the server what we see, hear what is ready ----------
 
-  async function requestTile(z: number, x: number, y: number) {
-    const key = `${z}/${x}/${y}`;
-    cache.set(key, { state: "loading" });
-    let retryMs = 3000;
+  let ws: WebSocket | undefined;
+  let retry = 0;
+  let closed = false;
+  let currentView: View | null = null;
+  let lastViewMsg = "";
+  let viewTimer: ReturnType<typeof setTimeout> | undefined;
+  let viewStart = 0; // when the current view began (for the "last fill" timer)
+
+  function connect() {
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const sock = new WebSocket(`${proto}://${location.host}/ws`);
+    ws = sock;
+    sock.onopen = () => {
+      live = true;
+      retry = 0;
+      flushView(); // a fresh connection knows nothing about us, so say what we are looking at
+    };
+    sock.onmessage = (e) => {
+      try {
+        const msg = JSON.parse(e.data);
+        if (msg.t === "ready") for (const key of msg.tiles as string[]) fetchTile(key);
+      } catch {
+        /* ignore garbage */
+      }
+    };
+    sock.onclose = () => {
+      live = false;
+      if (closed) return;
+      // Exponential backoff with jitter, so a restarted server isn't stampeded by every client at once.
+      const delay = Math.min(10_000, 500 * 2 ** retry++) * (0.5 + Math.random() / 2);
+      setTimeout(connect, delay);
+    };
+  }
+
+  function flushView() {
+    const sock = ws;
+    if (!currentView || !sock || sock.readyState !== WebSocket.OPEN) return;
+    sock.send(JSON.stringify({ t: "view", ...currentView }));
+  }
+
+  /** Report the viewport, but only when the set of visible tiles changed, and at most ~12 times a second. */
+  function sendView(v: View) {
+    currentView = v;
+    const msg = JSON.stringify(v);
+    if (msg === lastViewMsg) return;
+    lastViewMsg = msg;
+    viewStart = performance.now();
+    if (viewTimer) return; // a send is already scheduled, and it will carry the latest view
+    viewTimer = setTimeout(() => {
+      viewTimer = undefined;
+      flushView();
+    }, 80);
+  }
+
+  // ---- tile loading: only when the server says a tile exists ---------------
+
+  async function fetchTile(key: string) {
+    if (cache.has(key)) return;
+    cache.set(key, { state: "fetching" });
     try {
       const res = await fetch(`/tiles/${key}`);
       if (res.status === 200) {
@@ -47,18 +106,13 @@
         schedule();
         return;
       }
-      if (res.status === 202) retryMs = 1000; // still rendering, so poll again soon
     } catch {
-      /* network error: fall through and retry slowly */
+      /* fall through */
     }
-    cache.set(key, { state: "pending" });
-    setTimeout(() => {
-      if (wanted.has(key)) requestTile(z, x, y);
-      else cache.delete(key); // nobody is looking at it any more
-    }, retryMs);
+    cache.delete(key); // the next "ready" message or view will try again
   }
 
-  /** While a tile loads, show the blurry version from a coarser level. */
+  /** While a tile is missing, show the blurry version from a coarser level. */
   function drawFallback(
     ctx: CanvasRenderingContext2D,
     z: number, tx: number, ty: number,
@@ -78,7 +132,7 @@
     if (cache.size <= 800) return;
     for (const [key, entry] of cache) {
       if (cache.size <= 600) break;
-      if (wanted.has(key)) continue;
+      if (keep.has(key)) continue;
       entry.bitmap?.close();
       cache.delete(key);
     }
@@ -105,8 +159,7 @@
     const y0 = Math.max(0, Math.floor(cyT - height / 2 / tilePx));
     const y1 = Math.min(n - 1, Math.floor(cyT + height / 2 / tilePx));
 
-    const nextWanted = new Set<string>();
-    const todo: { x: number; y: number; d: number }[] = [];
+    const nextKeep = new Set<string>();
     let ready = 0;
     let total = 0;
 
@@ -121,7 +174,7 @@
         const dh = Math.ceil(sy + tilePx) - dy;
 
         const key = `${z}/${tx}/${ty}`;
-        nextWanted.add(key);
+        nextKeep.add(key);
         total++;
 
         const entry = cache.get(key);
@@ -130,7 +183,6 @@
           ready++;
         } else {
           drawFallback(ctx, z, tx, ty, dx, dy, dw, dh);
-          if (!entry) todo.push({ x: tx, y: ty, d: (tx + 0.5 - cxT) ** 2 + (ty + 0.5 - cyT) ** 2 });
         }
 
         if (showGrid) {
@@ -143,9 +195,19 @@
       }
     }
 
-    wanted = nextWanted;
-    todo.sort((a, b) => a.d - b.d); // ask for the tiles nearest the center first
-    for (const t of todo) requestTile(z, t.x, t.y);
+    // Keep the coarser tiles that serve as fallbacks, too.
+    for (let k = 1; k <= Math.min(ANCESTOR_LEVELS, z); k++) {
+      const f = 2 ** k;
+      for (let ay = Math.floor(y0 / f); ay <= Math.floor(y1 / f); ay++)
+        for (let ax = Math.floor(x0 / f); ax <= Math.floor(x1 / f); ax++) nextKeep.add(`${z - k}/${ax}/${ay}`);
+    }
+    keep = nextKeep;
+
+    sendView({ z, x0, x1, y0, y1 });
+    if (total > 0 && ready === total && viewStart > 0) {
+      fillMs = Math.round(performance.now() - viewStart);
+      viewStart = 0;
+    }
     evict();
 
     hud = {
@@ -238,6 +300,7 @@
 
   onMount(() => {
     readHash();
+    connect();
     const onHash = () => { readHash(); schedule(); };
     const ro = new ResizeObserver(resize);
     ro.observe(canvas);
@@ -246,6 +309,9 @@
     window.addEventListener("hashchange", onHash);
     resize();
     return () => {
+      closed = true;
+      ws?.close();
+      clearTimeout(viewTimer);
       ro.disconnect();
       canvas.removeEventListener("wheel", onWheel);
       window.removeEventListener("hashchange", onHash);
@@ -262,10 +328,12 @@
 ></canvas>
 
 <div class="hud">
+  <div>{live ? "● live" : "○ reconnecting"}</div>
   <div>zoom {hud.zoom.toFixed(2)} &middot; level {Math.round(hud.zoom)}</div>
   <div>re {hud.re.toPrecision(15)}</div>
   <div>im {hud.im.toPrecision(15)}</div>
   <div>tiles {hud.ready}/{hud.total}</div>
+  <div>last fill {fillMs ?? "…"} ms</div>
   <label><input type="checkbox" checked={showGrid} onchange={onGridToggle} /> tile grid</label>
 </div>
 
