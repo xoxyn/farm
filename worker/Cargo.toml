@@ -6,7 +6,6 @@ edition = "2024"
 [dependencies]
 aws-sdk-s3 = "1.163.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
-postgres = "0.19.15"
 rayon = "1.12.0"
 redis = { version = "1.8.3", features = ["streams"] }
 serde = { version = "1.0.229", features = ["derive"] }

@@ -1,12 +1,9 @@
-use image::{imageops, RgbaImage};
-use postgres::{Client as Pg, NoTls};
 use redis::streams::{StreamAutoClaimReply, StreamId, StreamReadReply};
 use std::{thread, time::{Duration, Instant}};
 use worker::{
-    mandelbrot,
+    mandelbrot::{self, TILE_PX},
     storage::{self, Store},
     task::Task,
-    tile::{tiles, Tile},
 };
 
 type BoxErr = Box<dyn std::error::Error>;
@@ -18,7 +15,6 @@ const MAX_DELIVERIES: i64 = 3; // a task gets at most 3 attempts
 
 struct Ctx {
     con: redis::Connection,
-    pg: Pg,
     store: Store,
     name: String,
     slow_ms: u64,
@@ -30,8 +26,6 @@ fn env_u64(key: &str, default: u64) -> u64 {
 
 fn main() -> Result<(), BoxErr> {
     let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-    let db_url = std::env::var("DATABASE_URL")
-        .unwrap_or_else(|_| "postgres://render:render@127.0.0.1:5432/render".into());
     let name = std::env::var("WORKER_NAME")
         .unwrap_or_else(|_| format!("worker-{}", std::process::id()));
     let slow_ms = env_u64("SLOW_MS", 0);
@@ -40,7 +34,6 @@ fn main() -> Result<(), BoxErr> {
     let client = redis::Client::open(redis_url)?;
     let mut ctx = Ctx {
         con: client.get_connection()?,
-        pg: Pg::connect(&db_url, NoTls)?,
         store: Store::from_env()?,
         name: name.clone(),
         slow_ms,
@@ -58,7 +51,7 @@ fn main() -> Result<(), BoxErr> {
     println!("{name} ready (lease {lease_ms}ms)");
 
     loop {
-        // 1. First, take over any task whose lease has expired.
+        // 1. Take over any task whose lease has expired.
         let claimed: StreamAutoClaimReply = redis::cmd("XAUTOCLAIM")
             .arg(STREAM).arg(GROUP).arg(&name)
             .arg(lease_ms).arg("0-0").arg("COUNT").arg(1)
@@ -67,7 +60,7 @@ fn main() -> Result<(), BoxErr> {
         if let Some(entry) = claimed.claimed.into_iter().next() {
             println!("{name}: reclaimed {}", entry.id);
             handle_entry(&entry, true, &mut ctx)?;
-            continue; // there may be more expired tasks
+            continue;
         }
 
         // 2. Otherwise wait for new work.
@@ -93,7 +86,6 @@ fn handle_entry(entry: &StreamId, reclaimed: bool, ctx: &mut Ctx) -> Result<(), 
         return dead_letter(ctx, entry, "", "missing task field");
     };
 
-    // A reclaimed task has been delivered before. Check how many times.
     if reclaimed {
         let deliveries = delivery_count(&mut ctx.con, &entry.id)?;
         if deliveries > MAX_DELIVERIES {
@@ -105,6 +97,9 @@ fn handle_entry(entry: &StreamId, reclaimed: bool, ctx: &mut Ctx) -> Result<(), 
         Ok(t) => t,
         Err(e) => return dead_letter(ctx, entry, &raw, &format!("unparseable: {e}")),
     };
+    if !task.is_valid() {
+        return dead_letter(ctx, entry, &raw, "tile address out of range");
+    }
 
     match process(&task, ctx) {
         Ok(()) => ack(&mut ctx.con, &entry.id),
@@ -147,79 +142,20 @@ fn process(task: &Task, ctx: &mut Ctx) -> Result<(), BoxErr> {
         return Err("poison pill (test hook)".into());
     }
 
-    // 1. Render
-    let tile = Tile::at(task.tile_x, task.tile_y, task.width, task.height, task.size);
-    let pixels = mandelbrot::render_tile(task.width, task.height, &tile, task.seed as u64);
+    let pixels = mandelbrot::render_tile(task.z, task.x, task.y, task.seed);
+    let render = start.elapsed();
     if ctx.slow_ms > 0 {
         thread::sleep(Duration::from_millis(ctx.slow_ms));
     }
 
-    // 2. Upload. Same key and same bytes every time, so repeating it is harmless.
-    let png = storage::encode_png(&pixels, tile.w, tile.h)?;
-    let key = format!("{}/{}_{}.png", task.job_id, task.tile_x, task.tile_y);
+    // Same address -> same key -> same bytes, so doing this twice is harmless.
+    let png = storage::encode_png(&pixels, TILE_PX, TILE_PX)?;
+    let key = format!("{}/{}/{}.png", task.z, task.x, task.y);
     ctx.store.put("tiles", &key, png)?;
 
-    // 3. Record the tile and bump the counter in ONE statement.
-    //    The INSERT succeeds only the first time this tile is seen, so `counted`
-    //    is 1 for a first completion and 0 for a duplicate.
-    let row = ctx.pg.query_opt(
-        "WITH ins AS (
-            INSERT INTO tiles_done (job_id, x, y) VALUES ($1, $2, $3)
-            ON CONFLICT DO NOTHING
-            RETURNING 1
-         )
-         UPDATE jobs
-            SET done = done + (SELECT count(*) FROM ins)::int,
-                status = CASE
-                    WHEN status = 'running'
-                     AND done + (SELECT count(*) FROM ins)::int = total
-                    THEN 'stitching' ELSE status END
-          WHERE id = $1
-      RETURNING done, total, width, height, tile_size, status,
-                (SELECT count(*) FROM ins)::int AS counted",
-        &[&task.job_id, &(task.tile_x as i32), &(task.tile_y as i32)],
-    )?;
-
-    let Some(row) = row else {
-        eprintln!("{}: no job row for {}, ignoring orphan task", ctx.name, task.job_id);
-        return Ok(());
-    };
-
-    let done: i32 = row.get("done");
-    let total: i32 = row.get("total");
-    let counted: i32 = row.get("counted");
-    let status: String = row.get("status");
     println!(
-        "{} job={} tile=({},{}) {done}/{total}{} in {:?}",
-        ctx.name,
-        &task.job_id[..8.min(task.job_id.len())],
-        task.tile_x, task.tile_y,
-        if counted == 0 { " (duplicate, not counted)" } else { "" },
-        start.elapsed()
+        "{} rendered z={} x={} y={} (render {:?}, total {:?})",
+        ctx.name, task.z, task.x, task.y, render, start.elapsed()
     );
-
-    // 4. Stitch if the job is ready. Stitching is idempotent too, so if the worker
-    //    that began it died, a retry of its task finds status 'stitching' and finishes.
-    if status == "stitching" {
-        let (w, h, size): (i32, i32, i32) = (row.get("width"), row.get("height"), row.get("tile_size"));
-        println!("{}: stitching job {}", ctx.name, task.job_id);
-        stitch(&ctx.store, &task.job_id, w as u32, h as u32, size as u32)?;
-        ctx.pg.execute(
-            "UPDATE jobs SET status = 'complete' WHERE id = $1 AND status = 'stitching'",
-            &[&task.job_id],
-        )?;
-        println!("{}: job {} complete", ctx.name, task.job_id);
-    }
     Ok(())
-}
-
-fn stitch(store: &Store, job_id: &str, w: u32, h: u32, size: u32) -> Result<(), BoxErr> {
-    let mut canvas = RgbaImage::new(w, h);
-    for t in tiles(w, h, size) {
-        let bytes = store.get("tiles", &format!("{job_id}/{}_{}.png", t.tx, t.ty))?;
-        let img = image::load_from_memory(&bytes)?.to_rgba8();
-        imageops::replace(&mut canvas, &img, t.x as i64, t.y as i64);
-    }
-    let png = storage::encode_png(canvas.as_raw(), w, h)?;
-    store.put("results", &format!("{job_id}.png"), png)
 }
