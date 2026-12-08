@@ -1,5 +1,5 @@
 WIP
 
 <p align="center">
-  <img src="as/farm.gif" width="800" alt="Farm Demo">
+  <img src="as/farm.gif" width="600" alt="Farm Demo">
 </p>
