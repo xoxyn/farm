@@ -1,31 +1,94 @@
+# Shared storage settings. Defaults make `docker compose up` work with no .env file.
+x-s3-env: &s3-env
+  S3_ENDPOINT: http://rustfs:9000
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-rustfsadmin}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-rustfsadmin}
+
 services:
   redis:
     image: redis:7
+    command: ["redis-server", "--appendonly", "yes"]   # persist to disk
+    volumes:
+      - redis-data:/data
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"   # for your host tools only
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
 
   rustfs:
     image: rustfs/rustfs:latest
-    ports:
-      - "9000:9000"   # S3 API
-      - "9001:9001"   # web console
     environment:
-      RUSTFS_ACCESS_KEY: rustfsadmin
-      RUSTFS_SECRET_KEY: rustfsadmin
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:-rustfsadmin}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:-rustfsadmin}
+      RUSTFS_CONSOLE_ENABLE: "true"
     volumes:
       - rustfs-data:/data
-
-  postgres:
-    image: postgres:17
-    environment:
-      POSTGRES_USER: render
-      POSTGRES_PASSWORD: render
-      POSTGRES_DB: render
     ports:
-      - "5432:5432"
-    volumes:
-      - pg-data:/var/lib/postgresql/data
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"   # web console
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/health || wget -qO- http://127.0.0.1:9000/health >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  stream:
+    build: ./stream
+    environment:
+      <<: *s3-env
+      REDIS_URL: redis://redis:6379
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      redis:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    init: true
+    restart: unless-stopped
+
+  worker:
+    build: ./worker
+    environment:
+      <<: *s3-env
+      REDIS_URL: redis://redis:6379
+      LEASE_MS: ${LEASE_MS:-30000}
+    depends_on:
+      redis:
+        condition: service_healthy
+      stream:
+        condition: service_healthy
+    deploy:
+      replicas: 5
+    init: true
+    restart: unless-stopped
+
+  browser:
+    build: ./browser
+    ports:
+      - "8080:80"
+    depends_on:
+      stream:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
 
 volumes:
+  redis-data:
   rustfs-data:
-  pg-data:

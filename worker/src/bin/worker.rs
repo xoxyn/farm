@@ -46,6 +46,7 @@ fn inflight_key(lane: &str, t: &Task) -> String {
 fn main() -> Result<(), BoxErr> {
     let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
     let name = std::env::var("WORKER_NAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| format!("worker-{}", std::process::id()));
     let lease_ms = env_u64("LEASE_MS", 30_000);
 
