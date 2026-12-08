@@ -1,0 +1,69 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: stream
+spec:
+  selector:
+    app: stream
+  ports:
+    - port: 3000
+      targetPort: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: stream
+spec:
+  replicas: {{ .Values.stream.replicas }}
+  selector:
+    matchLabels:
+      app: stream
+  template:
+    metadata:
+      labels:
+        app: stream
+      annotations:
+        # Changing the config changes this hash, which makes Kubernetes roll the Pods.
+        checksum/config: {{ include (print $.Template.BasePath "/config.yaml") . | sha256sum }}
+    spec:
+      terminationGracePeriodSeconds: 5   # see "Stopping Pods" below
+      # Kubernetes has no depends_on. This init container is the standard substitute.
+      initContainers:
+        - name: wait-for-deps
+          image: busybox:1.37
+          command: ["sh", "-c", "until nc -z redis 6379 && nc -z rustfs 9000; do echo waiting for redis and rustfs; sleep 2; done"]
+      containers:
+        - name: stream
+          image: "renderfarm/stream:{{ .Values.imageTag }}"
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          envFrom:
+            - configMapRef:
+                name: renderfarm-config
+          env:
+            - name: S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: s3-credentials
+                  key: accessKey
+            - name: S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: s3-credentials
+                  key: secretKey
+          ports:
+            - containerPort: 3000
+          # Readiness may check dependencies (/healthz pings Redis): "don't send me traffic".
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 3000
+            periodSeconds: 5
+          # Liveness must NOT depend on other services, or a Redis outage would
+          # restart every API Pod for no reason. It only asks "is the process alive?".
+          livenessProbe:
+            tcpSocket:
+              port: 3000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.stream.resources | nindent 12 }}

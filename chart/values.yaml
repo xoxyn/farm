@@ -1,0 +1,45 @@
+imageTag: dev
+imagePullPolicy: IfNotPresent   # our images are loaded into the nodes, never pulled
+
+# Local-only credentials. Real deployments inject these from outside the chart.
+s3:
+  accessKey: rustfsadmin
+  secretKey: rustfsadmin
+
+config:
+  leaseMs: "30000"
+  hotTtlMs: "20000"
+  coldTtlMs: "5000"
+
+redis:
+  image: redis:7
+  storage: 1Gi
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 256Mi }
+
+rustfs:
+  image: rustfs/rustfs:latest
+  storage: 5Gi
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { memory: 1Gi }
+
+stream:
+  replicas: 2
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { memory: 512Mi }
+
+worker:
+  replicas: 3
+  resources:
+    requests: { cpu: 250m, memory: 64Mi }
+    limits: { cpu: "1", memory: 256Mi }
+
+browser:
+  replicas: 2
+  nodePort: 30080
+  resources:
+    requests: { cpu: 10m, memory: 16Mi }
+    limits: { memory: 64Mi }

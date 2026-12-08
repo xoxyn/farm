@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: renderfarm-config
+data:
+  REDIS_URL: "redis://redis:6379"
+  S3_ENDPOINT: "http://rustfs:9000"
+  LEASE_MS: {{ .Values.config.leaseMs | quote }}
+  HOT_TTL_MS: {{ .Values.config.hotTtlMs | quote }}
+  COLD_TTL_MS: {{ .Values.config.coldTtlMs | quote }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: s3-credentials
+type: Opaque
+stringData:
+  accessKey: {{ .Values.s3.accessKey | quote }}
+  secretKey: {{ .Values.s3.secretKey | quote }}
