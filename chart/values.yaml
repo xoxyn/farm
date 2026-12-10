@@ -39,7 +39,19 @@ worker:
 
 browser:
   replicas: 2
+  serviceType: NodePort   # ClusterIP when an Ingress fronts the app (see values-dev.yaml)
   nodePort: 30080
   resources:
     requests: { cpu: 10m, memory: 16Mi }
     limits: { memory: 64Mi }
+
+# Optional Ingress. The browser image's nginx already proxies /tiles and /ws to `stream`,
+# so only "/" needs routing. Off by default; on for the shared dev cluster.
+ingress:
+  enabled: false
+  className: nginx
+  host: farm.localhost
+  annotations:
+    # Long-lived WebSockets: the default 60s read timeout would cut idle viewers.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"

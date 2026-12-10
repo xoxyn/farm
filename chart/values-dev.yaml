@@ -1,0 +1,19 @@
+# Overlay for the shared dev cluster (kind cluster "dev", context kind-dev).
+# Usage: CLUSTER=dev NAMESPACE=farm ./scripts/kind-deploy.sh
+imageTag: dev
+imagePullPolicy: IfNotPresent
+
+# ingress-nginx is already installed and listening on the node's port 80.
+ingress:
+  enabled: true
+  className: nginx
+  host: farm.localhost
+
+# The Ingress is the public entry point, so the Service needs no NodePort.
+browser:
+  serviceType: ClusterIP
+
+worker:
+  replicas: 3
+stream:
+  replicas: 2
