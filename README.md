@@ -41,6 +41,7 @@ Rust workers render only the tiles you actually look at, on demand.
 | `browser/` | Pan/zoom viewer that requests tiles over WebSocket | Svelte 5, Vite, canvas |
 | `chart/`   | Helm chart: StatefulSets, Deployments, probes, PVCs | Kubernetes |
 | `scripts/` | `kind-deploy.sh`: build → `kind load` → `helm upgrade --install` | kind, Helm |
+| `Makefile` | Shortcuts for deploying and managing the Helm release (`make help`) | make, Helm, kubectl |
 | `data/`    | Scratch space for local tiles | — |
 
 Tiles are addressed Google-Maps style: level `z` is a `2^z × 2^z` grid of 256 px tiles, `z` from 0 to
@@ -182,28 +183,83 @@ poison-pill hook that always fails, to exercise the dead-letter path.
 
 ## Kubernetes (kind + Helm)
 
+The chart lives in `chart/`. Two values files ship with it:
+
+| File | Browser exposed via | Use for |
+|---|---|---|
+| `chart/values.yaml` | NodePort `30080`, no Ingress | a standalone kind cluster of your own |
+| `chart/values-dev.yaml` | Ingress at `http://farm.localhost` | the shared dev cluster (kind cluster `dev`, ingress-nginx already installed) |
+
+### Deploy
+
+The simplest route is the Makefile, which targets the shared dev cluster by default
+(`CLUSTER=dev`, `NAMESPACE=farm`, `-f chart/values-dev.yaml`):
+
 ```bash
-kind create cluster --config kind-cluster.yaml   # 1 control plane, 2 workers
-./scripts/kind-deploy.sh                         # build 3 images, load them, helm install
+make up          # load the newest images into kind, then helm upgrade --install
+make status      # release + pods
+```
+
+`make up` finds the newest timestamp-tagged `renderfarm/worker` image in local Docker and deploys that
+tag. Run `make tag` to see which one it will pick, or pass one explicitly with `make up TAG=<tag>`.
+Run `make help` for the rest (logs, pause, teardown).
+
+Without make, the build-and-deploy script does the same job, including the image build:
+
+```bash
+CLUSTER=dev NAMESPACE=farm ./scripts/kind-deploy.sh
 ```
 
 The script tags each image with a fresh timestamp (Kubernetes can't tell a rebuilt `:dev` image
-apart), loads it into kind, and runs `helm upgrade --install renderfarm ./chart --wait`. Then:
+apart), loads it into kind, and runs `helm upgrade --install renderfarm ./chart --wait` with that
+tag. The chart's own default is `imageTag: dev`, so if you call Helm directly you must pass the tag:
 
 ```bash
-kubectl -n renderfarm get pods
-open http://localhost:8080                        # host port 8080 → NodePort 30080
+helm upgrade --install renderfarm ./chart \
+  --namespace farm --create-namespace \
+  -f chart/values-dev.yaml \
+  --set imageTag=<tag>
 ```
+
+Otherwise the pods sit in `ErrImagePull`, because `renderfarm/*:dev` exists nowhere. The images are
+only ever loaded into the nodes, never pulled from a registry (`imagePullPolicy: IfNotPresent`).
+
+Then:
+
+```bash
+kubectl -n farm get pods
+open http://farm.localhost                        # via ingress-nginx on the dev cluster
+```
+
+On a standalone cluster created with `kind create cluster --config kind-cluster.yaml`, deploy with
+the base `values.yaml` instead (drop the `-f chart/values-dev.yaml`) and open
+`http://localhost:8080`, which is host port 8080 → NodePort 30080.
 
 Redis and RustFS run as StatefulSets with PVCs; `stream`, `worker`, and `browser` are Deployments.
-Init containers stand in for Compose's `depends_on`, and a config checksum annotation makes changing
-`chart/values.yaml` roll the pods. Scale workers during a render to watch it speed up:
+Init containers stand in for Compose's `depends_on`, so `stream` and `worker` show `Init:0/1` until
+Redis and RustFS answer. The init containers use `busybox:1.37`, which kind must be able to pull (or
+have loaded). A config checksum annotation on `stream` and `worker` makes changing the `config` or
+`s3` values roll those pods. Scale workers during a render to watch it speed up:
 
 ```bash
-kubectl -n renderfarm scale deploy/worker --replicas=10
+kubectl -n farm scale deploy/worker --replicas=10
 ```
 
-Tear down with `kind delete cluster --name renderfarm`.
+### Tear down
+
+```bash
+make down        # helm uninstall renderfarm -n farm
+```
+
+Uninstalling keeps the Redis and RustFS PVCs, so stored tiles survive a reinstall. To wipe them too:
+
+```bash
+make clean       # uninstall + delete all PVCs in the namespace
+```
+
+Only delete the cluster itself if it is yours alone. On the shared `dev` cluster, `make down` is
+enough; `kind delete cluster --name dev` would destroy everyone else's workloads too. For a
+standalone cluster, `kind delete cluster --name <cluster>` removes everything.
 
 ## Configuration
 
